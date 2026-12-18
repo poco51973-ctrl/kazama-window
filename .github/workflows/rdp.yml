@@ -1,0 +1,153 @@
+name: Kazama Windows RDP (Tailscale)
+
+run-name: "Kazama RDP · ${{ inputs.windows }} · boost ${{ inputs.boost }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: "Windows version"
+        type: choice
+        default: windows-latest
+        options:
+          - windows-latest
+          - windows-2025
+          - windows-2022
+      boost:
+        description: "Storage Booster: safe = caches | deep = + system leftovers | max = + removes apps/SDKs (Edge, Unity, R, Haskell, Visual Studio...)"
+        type: choice
+        default: max
+        options: ["off", "safe", "deep", "max"]
+      nla:
+        description: "Network Level Authentication. Turn OFF only to troubleshoot 'credentials rejected' errors (safe only over Tailscale)"
+        type: boolean
+        default: true
+      slow_cleanup:
+        description: "Booster deep/max: also run DISM component cleanup and clear event logs (slow, small gain)"
+        type: boolean
+        default: false
+      boost_max_minutes:
+        description: "Storage Booster time limit in minutes (steps that would start later are skipped; 0 = unlimited)"
+        type: string
+        default: "20"
+      keep:
+        description: "Apps to KEEP in max mode (comma separated ids, see windows/kazama-catalog.psd1). Chrome is always kept."
+        type: string
+        default: "chrome"
+      duration:
+        description: "Max session length in minutes (10-345)"
+        type: string
+        default: "330"
+      idle_timeout:
+        description: "Stop after N minutes with no active RDP session (0 = never)"
+        type: string
+        default: "30"
+      username:
+        description: "RDP username (password = RDP_PASSWORD secret)"
+        type: string
+        default: "kazama"
+      tailscale_hostname:
+        description: "Tailscale machine name (empty = kazama-win-<run id>)"
+        type: string
+        default: ""
+      packages:
+        description: "Optional Chocolatey packages, e.g. googlechrome,vscode"
+        type: string
+        default: ""
+      save_files:
+        description: "Upload Desktop + Documents as an artifact when the session ends"
+        type: boolean
+        default: false
+      language:
+        description: "Log language"
+        type: choice
+        default: en
+        options: [en, id]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kazama-rdp
+  cancel-in-progress: false
+
+jobs:
+  rdp:
+    name: Kazama RDP (${{ inputs.windows }})
+    runs-on: ${{ inputs.windows }}
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      KZ_LANG: ${{ inputs.language }}
+      KZ_USERNAME: ${{ inputs.username }}
+      KZ_WINDOWS: ${{ inputs.windows }}
+      KZ_DURATION: ${{ inputs.duration }}
+      KZ_IDLE: ${{ inputs.idle_timeout }}
+      KZ_TS_HOSTNAME: ${{ inputs.tailscale_hostname }}
+      KZ_PACKAGES: ${{ inputs.packages }}
+      KZ_KEEP: ${{ inputs.keep }}
+      KZ_RDP_NLA: ${{ inputs.nla }}
+      KZ_SLOW_CLEANUP: ${{ inputs.slow_cleanup }}
+      KZ_BOOST_MAX_MINUTES: ${{ inputs.boost_max_minutes }}
+      KZ_SAVE_FILES: ${{ inputs.save_files }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Start timer
+        run: Add-Content -Path $env:GITHUB_ENV -Value "KZ_STARTED_AT=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+
+      - name: Set up RDP
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          RDP_PASSWORD_VAR: ${{ vars.RDP_PASSWORD }}
+        run: ./scripts/setup-rdp.ps1
+
+      - name: Kazama desktop (wallpaper + booster shortcut)
+        run: ./windows/kazama-setup.ps1 -Language '${{ inputs.language }}' -Booster '${{ inputs.boost }}' -Keep "$env:KZ_KEEP" -Schedule off -Wallpaper true
+
+      - name: Install extra packages
+        if: inputs.packages != ''
+        run: ./scripts/install-packages.ps1
+
+      - name: Tailscale
+        id: tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          TAILSCALE_AUTHKEY_VAR: ${{ vars.TAILSCALE_AUTHKEY }}
+        run: ./scripts/tunnel-tailscale.ps1
+
+      - name: Show connection details
+        env:
+          KZ_HOST: ${{ steps.tailscale.outputs.host }}
+          KZ_NAME: ${{ steps.tailscale.outputs.name }}
+        run: ./scripts/show-connection.ps1
+
+      - name: Connection self-test
+        env:
+          KZ_HOST: ${{ steps.tailscale.outputs.host }}
+        run: ./scripts/diagnose-rdp.ps1
+
+      # The connection is ready BEFORE the booster starts, so you can already connect while it cleans up.
+      # The session timer keeps running; the booster never runs longer than boost_max_minutes.
+      - name: Storage Booster (runs while you are connected)
+        if: inputs.boost != 'off'
+        run: ./windows/kazama-booster.ps1 -Mode '${{ inputs.boost }}' -Language '${{ inputs.language }}' -Keep "$env:KZ_KEEP" -Quiet -NoPause
+
+      - name: Keep session alive
+        run: ./scripts/keepalive.ps1
+
+      - name: Cleanup
+        if: always()
+        run: ./scripts/cleanup.ps1
+
+      - name: Upload saved files
+        if: always() && inputs.save_files
+        uses: actions/upload-artifact@v4
+        with:
+          name: kazama-files-${{ github.run_id }}
+          path: ${{ runner.temp }}/kazama-files
+          if-no-files-found: ignore
+          retention-days: 3
